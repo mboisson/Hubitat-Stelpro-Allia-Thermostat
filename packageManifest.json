@@ -1,10 +1,10 @@
 {
   "packageName": "Stelpro Allia Zigbee Thermostat",
   "author": "Maxime Boissonneault",
-  "releaseNotes": "v1.2: fix thermostatModes and thermostatFanModes so that they work with the new Easy Dashboards. v1.1.1: fix refresh not happening after change of state, add offset so that thermostats don't all refresh in the same minute\nv1.1: Add configurable internal scheduled refresh operations to get power since these thermostats do not always report power change",
-  "version": "1.2",
+  "releaseNotes": "v1.3: Add STLO-34 support for 32-bit power and energy reporting, including combined meter reports. Existing HT402 thermostats retain 16-bit metering. Expose the native heating demand percentage. Apply the selected refresh interval on Configure, preference saves and operating state changes, including when refresh is disabled. Run Configure once on each previously paired STLO-34 after updating.\nv1.2: fix thermostatModes and thermostatFanModes so that they work with the new Easy Dashboards. v1.1.1: fix refresh not happening after change of state, add offset so that thermostats don't all refresh in the same minute\nv1.1: Add configurable internal scheduled refresh operations to get power since these thermostats do not always report power change",
+  "version": "1.3",
   "minimumHEVersion": "2.3.4",
-  "dateReleased": "2022-12-22",
+  "dateReleased": "2026-12-11",
   "licenseFile": "https://raw.githubusercontent.com/mboisson/Hubitat-Stelpro-Allia-Thermostat/main/LICENSE",
   "drivers": [
     {

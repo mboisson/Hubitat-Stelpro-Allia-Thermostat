@@ -24,6 +24,7 @@
  *  Author: Stelpro
  *
  *  Date: 2022-12-06
+ *  Version: 1.3
  */
 
 import groovy.transform.Field
@@ -47,6 +48,7 @@ metadata {
         attribute "temperature_display_mode", "string"
         attribute "keypad_lockout", "string"
         attribute "outdoor_temperature", "number"
+        attribute "heatingDemand", "number"
         attribute "supportedThermostatFanModes", "JSON_OBJECT"
 		attribute "supportedThermostatModes", "JSON_OBJECT"
         // 0x0000 (0): Basic
@@ -87,6 +89,19 @@ def parse(String description) {
     logDebug "Parse description $description"
     def descMap = zigbee.parseDescriptionAsMap(description)
     logDebug "Desc Map: $descMap"
+    if (description?.startsWith('read attr -') && descMap?.cluster == '0201' && meterReportingDataType() == 0x23) {
+        List<Map> meterReports = additionalMeterReports(descMap)
+        boolean meterAttribute = descMap.attrId in ['4008', '4009']
+        boolean skipPrimary = (meterAttribute && !isValidMeterAttribute(descMap)) ||
+            (descMap.attrId == '4002' && meterReports)
+        def result = skipPrimary ? null : parseAttribute(description, descMap)
+        meterReports.each { Map report -> parseAttribute(description, report) }
+        return result
+    }
+    return parseAttribute(description, descMap)
+}
+
+private def parseAttribute(String description, Map descMap) {
     def map = [:]
     if (description?.startsWith("read attr -")) {
         if (descMap.cluster == "0201" && descMap.attrId == "0000")
@@ -122,26 +137,15 @@ def parse(String description) {
         else if (descMap.cluster == "0201" && descMap.attrId == "0008") {
             logDebug "HEAT DEMAND"
             map.name = "thermostatOperatingState"
-            //map.value = getModeMap()[descMap.value]
-            if (descMap.value < "10") {
-                map.value = "idle"
-                final int interval = (settings.refreshScheduleIdle as Integer) ?: 0
-                if (interval > 0 && map.value != device.currentValue("thermostatOperatingState")) {
-                    log.info "${device} scheduling refresh every ${interval} minutes"
-                    scheduleRefresh(interval)
-                    runIn(5, 'refresh')
-                }
-            }
-            else {
-                map.value = "heating"
-                final int interval = (settings.refreshScheduleHeating as Integer) ?: 0
-                if (interval > 0 && map.value != device.currentValue("thermostatOperatingState")) {
-                    log.info "${device} scheduling refresh every ${interval} minutes"
-                    scheduleRefresh(interval)
-                    runIn(5, 'refresh')
-                }
+            map.value = descMap.value < "10" ? "idle" : "heating"
+            if (map.value != device.currentValue("thermostatOperatingState") && scheduleRefreshForOperatingState(map.value)) {
+                runIn(5, 'refresh')
             }
             sendEvent(name:"thermostatOperatingState", value:map.value)
+            if (descMap.value ==~ /(?i)[0-9a-f]{2}/) {
+                int demand = Integer.parseInt(descMap.value, 16)
+                if (demand <= 100) { sendEvent(name:"heatingDemand", value:demand, unit:"%") }
+            }
         }
         else if (descMap.cluster == "0204" && descMap.attrId == "0000") {
             map.value = getTemperatureDisplayModeMap()[descMap.value]
@@ -199,11 +203,24 @@ def parse(String description) {
  */
 private void scheduleRefresh(final int intervalMin) {
     final Random rnd = new Random()
+    String cron = "${rnd.nextInt(59)} ${rnd.nextInt(intervalMin)}-59/${intervalMin} * ? * * *"
     unschedule('refresh')
-    log.info "${rnd.nextInt(59)} ${rnd.nextInt(intervalMin)}-59/${intervalMin} * ? * * *"
-    schedule("${rnd.nextInt(59)} ${rnd.nextInt(intervalMin)}-59/${intervalMin} * ? * * *", 'refresh')
+    log.info "${device} scheduling refresh every ${intervalMin} minutes (${cron})"
+    schedule(cron, 'refresh')
 }
 
+private boolean scheduleRefreshForOperatingState(String operatingState) {
+    boolean heating = operatingState == 'heating'
+    def preference = heating ? settings.refreshScheduleHeating : settings.refreshScheduleIdle
+    int interval = (preference != null ? preference :
+        (heating ? RefreshIntervalOpts.defaultValueHeating : RefreshIntervalOpts.defaultValueIdle)) as int
+    if (interval <= 0) {
+        unschedule('refresh')
+        return false
+    }
+    scheduleRefresh(interval)
+    return true
+}
 
 def logsOff(){
    log.warn "debug logging disabled..."
@@ -251,6 +268,7 @@ def configure(){
     log.warn "configure..."
     unschedule()
     runIn(1800,logsOff)    
+    scheduleRefreshForOperatingState(device.currentValue('thermostatOperatingState'))
     logDebug "binding to Thermostat cluster"
 
     // Configure Default values if null
@@ -286,8 +304,9 @@ def configure(){
     cmds += zigbee.configureReporting(0x201, 0x0000, 0x29, 10, Integer.parseInt(reportingSeconds), (int) tempChange)   //Attribute ID 0x0000 = local temperature, Data Type: S16BIT
     cmds += zigbee.configureReporting(0x201, 0x0008, 0x20, 10, 900, 5)   //Attribute ID 0x0008 = pi heating demand, Data Type: U8BIT
     cmds += zigbee.configureReporting(0x201, 0x0012, 0x29, 10, 60, 1)     //Attribute ID 0x0012 = occupied heat setpoint, Data Type: S16BIT
-    cmds += zigbee.configureReporting(0x201, 0x4008, 0x29, 10, Integer.parseInt(reportingSeconds), (int) powerReport)     //Attribute ID 0x4008 = power usage, Data Type: S16BIT
-    cmds += zigbee.configureReporting(0x201, 0x4009, 0x29, 10, Integer.parseInt(reportingSeconds), 10)     //Attribute ID 0x4009 = energy usage, Data Type: S16BIT
+    int meterDataType = meterReportingDataType()
+    cmds += zigbee.configureReporting(0x201, 0x4008, meterDataType, 10, Integer.parseInt(reportingSeconds), (int) powerReport) // Power
+    cmds += zigbee.configureReporting(0x201, 0x4009, meterDataType, 10, Integer.parseInt(reportingSeconds), 10) // Energy
     
     cmds += zigbee.configureReporting(0x204, 0x0000, 0x30, 10, 900)         //Attribute ID 0x0000 = temperature display mode, Data Type: 8 bits enum
     cmds += zigbee.configureReporting(0x204, 0x0001, 0x30, 10, 900)         //Attribute ID 0x0001 = keypad lockout, Data Type: 8 bits enum
@@ -313,11 +332,29 @@ def getKeypadLockoutMap() { [
     "01":"locked"
 ]}
 
+// STLO-34 reports unsigned 32-bit meter values. Older models use signed 16-bit reporting.
+private int meterReportingDataType() {
+    return device.getDataValue('model') == 'STLO-34' ? 0x23 : 0x29
+}
+
+private boolean isValidMeterAttribute(Map attribute) {
+    String value = attribute.value?.toString()
+    return attribute.encoding == '23' && attribute.status in [null, '0', '00'] &&
+        (value ==~ /(?i)[0-9a-f]{8}/) && !value.equalsIgnoreCase('FFFFFFFF')
+}
+
+private List<Map> additionalMeterReports(Map description) {
+    // STLO-34 can send the meter values after another attribute in the same report.
+    if (!(description.command in ['01', '0A']) || !(description.additionalAttrs instanceof List)) { return [] }
+    return description.additionalAttrs.findAll { it instanceof Map && it.attrId != description.attrId &&
+        it.attrId in ['4008', '4009'] && isValidMeterAttribute(it) }.collect { [cluster: '0201'] + it }
+}
+
 def getPower(value)
 {
     if (value != null) {
         logDebug("getPower: value $value")
-        def power = Integer.parseInt(value, 16)
+        def power = Long.parseLong(value, 16)
         return power
     }
 }
@@ -325,7 +362,7 @@ def getEnergy(value)
 {
     if (value != null) {
         logDebug("getEnergy: value $value")
-        def energy = Integer.parseInt(value, 16)/1000
+        def energy = Long.parseLong(value, 16)/1000
         return energy
     }
 }
@@ -423,7 +460,8 @@ def setOutdoorTemperature(preciseDegrees) {
 }
 
 def updated() {
-    parameterSetting()
+    scheduleRefreshForOperatingState(device.currentValue('thermostatOperatingState'))
+    return parameterSetting()
 }
 
 def parameterSetting() {
